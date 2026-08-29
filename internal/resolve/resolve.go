@@ -16,20 +16,35 @@ type Host struct {
 	Addrs []string
 }
 
+// LookupFunc resolves a hostname to its addresses. It matches the signature of
+// net.Resolver.LookupHost, which is the default, and lets tests substitute a
+// resolver that needs no network.
+type LookupFunc func(ctx context.Context, host string) ([]string, error)
+
 // Resolver resolves hostnames concurrently, bounded by a worker count and a
 // shared rate limiter.
 type Resolver struct {
 	workers int
 	rl      *ratelimit.Limiter
-	res     *net.Resolver
+	lookup  LookupFunc
 }
 
-// New returns a Resolver with the given worker count (minimum 1).
+// New returns a Resolver that uses the system resolver.
 func New(workers int, rl *ratelimit.Limiter) *Resolver {
+	return NewWithLookup(workers, rl, nil)
+}
+
+// NewWithLookup returns a Resolver using a custom lookup function. A nil
+// lookup falls back to the system resolver, and a worker count below 1 is
+// raised to 1.
+func NewWithLookup(workers int, rl *ratelimit.Limiter, lookup LookupFunc) *Resolver {
 	if workers < 1 {
 		workers = 1
 	}
-	return &Resolver{workers: workers, rl: rl, res: net.DefaultResolver}
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupHost
+	}
+	return &Resolver{workers: workers, rl: rl, lookup: lookup}
 }
 
 // Stream reads candidate names from in and emits the ones that resolve on the
@@ -45,7 +60,7 @@ func (r *Resolver) Stream(ctx context.Context, in <-chan string) <-chan Host {
 				if err := r.rl.Wait(ctx); err != nil {
 					return
 				}
-				addrs, err := r.res.LookupHost(ctx, name)
+				addrs, err := r.lookup(ctx, name)
 				if err != nil || len(addrs) == 0 {
 					continue
 				}

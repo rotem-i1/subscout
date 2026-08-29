@@ -4,6 +4,7 @@
 package probe
 
 import (
+	"bytes"
 	"context"
 	"html"
 	"io"
@@ -55,6 +56,38 @@ func New(workers int, client *http.Client, rl *ratelimit.Limiter) *Prober {
 
 var titleRe = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
+// maxBody caps how much of a response is read. The title lives in <head>, so
+// readHead usually stops long before this.
+const maxBody = 128 << 10
+
+// readHead reads at most maxBody bytes, stopping as soon as the closing
+// </title> tag has been seen. Recon probes hundreds of hosts and only needs
+// the head of each page, so this avoids pulling down whole documents.
+func readHead(r io.Reader) []byte {
+	var buf []byte
+	chunk := make([]byte, 8<<10)
+	needle := []byte("</title>")
+	for len(buf) < maxBody {
+		n, err := r.Read(chunk)
+		if n > 0 {
+			// Search only the newly read region, plus an overlap the width of
+			// the needle so a tag split across two reads is still found.
+			from := len(buf) - len(needle)
+			if from < 0 {
+				from = 0
+			}
+			buf = append(buf, chunk[:n]...)
+			if bytes.Contains(bytes.ToLower(buf[from:]), needle) {
+				break
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return buf
+}
+
 // extractTitle pulls the <title> text out of an HTML body, collapsing runs of
 // whitespace and capping the length. It is rune-safe.
 func extractTitle(body []byte) string {
@@ -86,7 +119,7 @@ func (p *Prober) probeOne(ctx context.Context, h resolve.Host) Result {
 		if err != nil {
 			continue // try the next scheme
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+		body := readHead(resp.Body)
 		resp.Body.Close()
 
 		res.Alive = true

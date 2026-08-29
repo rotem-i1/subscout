@@ -66,19 +66,31 @@ func clean(raw, domain string) (string, bool) {
 	return "", false
 }
 
+// isSep reports whether r separates hosts within a single raw field. A source
+// may pack several hosts into one string (crt.sh does this with newlines).
+func isSep(r rune) bool {
+	return r == '\n' || r == '\r' || r == ',' || r == ' ' || r == '\t'
+}
+
+// Normalize splits one raw field from a source into the valid, normalized
+// hostnames it contains. It does not dedupe — callers that stream results hold
+// their own seen-set; Merge does it for the batch case.
+func Normalize(domain, raw string) []string {
+	var out []string
+	for _, part := range strings.FieldsFunc(raw, isSep) {
+		if h, ok := clean(part, domain); ok {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
 // Merge normalizes, filters to domain, dedupes and sorts candidate hosts.
-// A single input string may carry several hosts separated by whitespace,
-// commas or newlines (crt.sh does this), so those are split first.
 func Merge(domain string, candidates []string) []string {
 	set := make(map[string]struct{})
-	split := func(r rune) bool {
-		return r == '\n' || r == '\r' || r == ',' || r == ' ' || r == '\t'
-	}
 	for _, c := range candidates {
-		for _, part := range strings.FieldsFunc(c, split) {
-			if h, ok := clean(part, domain); ok {
-				set[h] = struct{}{}
-			}
+		for _, h := range Normalize(domain, c) {
+			set[h] = struct{}{}
 		}
 	}
 	out := make([]string, 0, len(set))

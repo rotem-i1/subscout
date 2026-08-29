@@ -5,7 +5,7 @@
 [![CI](https://github.com/rotem-i1/subscout/actions/workflows/ci.yml/badge.svg)](https://github.com/rotem-i1/subscout/actions/workflows/ci.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/rotem-i1/subscout.svg)](https://pkg.go.dev/github.com/rotem-i1/subscout)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go)
+![Go 1.21+](https://img.shields.io/badge/Go-1.21%2B-00ADD8?logo=go)
 
 `subscout` maps an organization's public web footprint. Give it a domain you are
 authorized to test and it will:
@@ -36,11 +36,10 @@ subscout 1.0.0 — passive subdomain & attack-surface mapper
 !  Use only against domains you own or are explicitly authorized to test.
 >  target: github.com
 
-   [hackertarget]   51
-   [rapiddns    ]  174
+>  querying sources; resolving and probing as results arrive…
    [crt.sh      ]    0  (partial: crt.sh: unexpected status 502)
-
->  115 unique candidates — resolving and probing…
+   [hackertarget]   51
+   [rapiddns    ]  175
 
 CODE    HOST                             SERVER            TITLE / REDIRECT
 200     admin.github.com                 nginx             -> https://github.okta.com/app/githubincprod_stafftoolsok…  GitHub, Inc. - Prod - Sign In
@@ -50,18 +49,18 @@ CODE    HOST                             SERVER            TITLE / REDIRECT
 200     codeql.github.com                GitHub.com        CodeQL
 200     docs.github.com                                    -> https://docs.github.com/en  GitHub Docs
 503     atom-installer.github.com        Varnish           503 No healthy IP available for the backend
+503     garage.github.com                                  Unicorn! · GitHub
 403     f.cloud.github.com               GitHub Cloud
 DNS     autodiscover.github.com                            2603:1046:c12:1400::8, 40.99.44.24, 40.99.44.8, …
 200     bounty.github.com                GitHub.com        GitHub Security | GitHub Bug Bounty
 200     securitylab.github.com           GitHub.com        GitHub Security Lab | Securing open source software, together.
-200     support.enterprise.github.com    nginx             -> https://github.okta.com/app/zendesk/kxpia17hETAUWOCDZB…  GitHub, Inc. - Prod - Sign In
 404     gandalf.github.com               GitHub.com        Page not found · GitHub Pages
 ...
 
 >  115 discovered · 113 resolved · 108 live
 ```
 
-Two seconds of passive recon surfaces the Okta SSO endpoints, an auth-gated
+About twenty seconds of passive recon surfaces the Okta SSO endpoints, an auth-gated
 internal service (`central`, 401), a dead backend (`atom-installer`, 503) and
 mail-only infrastructure (`autodiscover`, DNS but no web) — the kind of map you
 want before a real engagement.
@@ -113,7 +112,8 @@ subscout [flags] <domain>
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-c` | `40` | Concurrent workers for DNS + HTTP |
-| `-rate` | `20` | Max network requests per second (`0` = unlimited) |
+| `-rate` | `20` | Max HTTP probes per second against the target (`0` = unlimited) |
+| `-dns-rate` | `100` | Max DNS lookups per second (`0` = unlimited) |
 | `-timeout` | `8` | Per-probe timeout, seconds |
 | `-source-timeout` | `30` | Per-source timeout, seconds (crt.sh can be slow) |
 | `-json` | | Write results as JSON |
@@ -151,11 +151,21 @@ flowchart LR
     P --> O[table / json / csv]
 ```
 
-The three stages are wired as a streaming pipeline over Go channels: as soon as
-a candidate resolves it is handed to a probe worker, so DNS and HTTP work
-overlap instead of running in lockstep. Both pools are bounded by `-c` and share
-a single token-bucket rate limiter, so the tool's total network footprint stays
-predictable no matter how many hosts turn up.
+All three stages run concurrently over Go channels. Hosts are forwarded to the
+resolver **as each source returns**, not after every source has finished, so one
+slow source cannot stall the run — which matters, because crt.sh is regularly
+slow and sometimes down. A candidate that resolves is handed straight to a probe
+worker, so discovery, DNS and HTTP work all overlap.
+
+DNS lookups and HTTP probes are rate limited **separately**: probes are real
+traffic to the target's web servers (`-rate`, gentle by default), while lookups
+go to your local resolver and are mostly cache hits (`-dns-rate`). Both pools are
+bounded by `-c`, so the tool's footprint stays predictable no matter how many
+hosts turn up.
+
+Measured on a 115-host target, overlapping the stages and splitting the limiters
+cut a run from ~32s to ~21s, and made the timing far more consistent — the old
+pipeline's runtime swung with crt.sh's mood.
 
 ### Sources
 
@@ -201,8 +211,14 @@ APIs), but the resolve and probe stages do send traffic to the target, so:
 - **Idiomatic concurrency** — `context`-based cancellation (clean `Ctrl-C`),
   channel pipeline, bounded worker pools, a hand-rolled token-bucket limiter.
 - **Tested** — unit tests cover host normalization, the rate limiter's
-  throttle/cancel behavior, DNS filtering, and HTTP probing (via `httptest`).
-  CI runs `go vet`, `gofmt`, and `go test -race` on every push.
+  throttle/cancel behaviour, DNS filtering, HTTP probing, and the output
+  formatters. The pipeline tests are hermetic (a stub resolver and a local
+  server, no network) and include a timing regression test that fails if the
+  stages ever stop overlapping. CI runs `go vet`, `gofmt` and `go test -race`
+  against Go 1.21 and latest on every push.
+- **Bandwidth-aware** — probes stop reading a response as soon as `</title>`
+  is seen and never read more than 128 KB, so mapping hundreds of hosts does
+  not mean downloading hundreds of full pages.
 - **`internal/` layout** — the packages (`sources`, `resolve`, `probe`,
   `pipeline`, `output`, `ratelimit`) each do one job and are wired together in
   `cmd/subscout`.

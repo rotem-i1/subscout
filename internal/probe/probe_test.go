@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/rotem-i1/subscout/internal/ratelimit"
 	"github.com/rotem-i1/subscout/internal/resolve"
@@ -65,5 +67,52 @@ func TestProbeOneDeadServer(t *testing.T) {
 	}
 	if res.Host != "192.0.2.1:80" {
 		t.Errorf("host = %q, want it preserved", res.Host)
+	}
+}
+
+// endlessReader yields a fixed prefix and then an unbounded run of filler,
+// standing in for a huge page body.
+type endlessReader struct{ prefix []byte }
+
+func (r *endlessReader) Read(p []byte) (int, error) {
+	if len(r.prefix) > 0 {
+		n := copy(p, r.prefix)
+		r.prefix = r.prefix[n:]
+		return n, nil
+	}
+	for i := range p {
+		p[i] = 'x'
+	}
+	return len(p), nil
+}
+
+func TestReadHeadStopsAtClosingTitle(t *testing.T) {
+	body := readHead(&endlessReader{prefix: []byte("<html><head><title>Early Title</title>")})
+
+	if got := extractTitle(body); got != "Early Title" {
+		t.Fatalf("title = %q, want %q", got, "Early Title")
+	}
+	// It must stop shortly after </title>, not keep pulling the whole page.
+	if len(body) > 16<<10 {
+		t.Fatalf("read %d bytes after </title>; expected an early stop", len(body))
+	}
+}
+
+func TestReadHeadCapsBodylessStream(t *testing.T) {
+	body := readHead(&endlessReader{prefix: []byte("<html>no title here")})
+	if len(body) > maxBody+(8<<10) {
+		t.Fatalf("read %d bytes, expected the %d cap to bound it", len(body), maxBody)
+	}
+	if got := extractTitle(body); got != "" {
+		t.Fatalf("expected no title, got %q", got)
+	}
+}
+
+func TestReadHeadFindsTitleSplitAcrossReads(t *testing.T) {
+	// A reader that hands back one byte at a time forces the closing tag to
+	// straddle read boundaries.
+	body := readHead(iotest.OneByteReader(strings.NewReader("<title>Split</title>" + strings.Repeat("y", 100))))
+	if got := extractTitle(body); got != "Split" {
+		t.Fatalf("title = %q, want %q", got, "Split")
 	}
 }

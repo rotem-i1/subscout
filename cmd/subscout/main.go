@@ -34,6 +34,7 @@ func main() {
 	var (
 		concurrency   int
 		rate          int
+		dnsRate       int
 		timeoutSec    int
 		srcTimeoutSec int
 		asJSON        bool
@@ -44,7 +45,8 @@ func main() {
 		showVersion   bool
 	)
 	flag.IntVar(&concurrency, "c", 40, "concurrent workers for DNS + HTTP")
-	flag.IntVar(&rate, "rate", 20, "max network requests per second (0 = unlimited)")
+	flag.IntVar(&rate, "rate", 20, "max HTTP probes per second against the target (0 = unlimited)")
+	flag.IntVar(&dnsRate, "dns-rate", 100, "max DNS lookups per second (0 = unlimited)")
 	flag.IntVar(&timeoutSec, "timeout", 8, "per-probe timeout in seconds")
 	flag.IntVar(&srcTimeoutSec, "source-timeout", 30, "timeout for each passive source (crt.sh can be slow)")
 	flag.BoolVar(&asJSON, "json", false, "write results as JSON")
@@ -87,16 +89,23 @@ func main() {
 	// so they get their own client with a longer timeout. Probes stay snappy.
 	sourceClient := newHTTPClient(time.Duration(srcTimeoutSec) * time.Second)
 	probeClient := newHTTPClient(timeout)
-	rl := ratelimit.New(rate)
-	defer rl.Close()
+
+	// DNS lookups and HTTP probes are limited separately: probes are real
+	// traffic to the target's web servers, while lookups go to the local
+	// resolver and are mostly served from cache.
+	httpRL := ratelimit.New(rate)
+	defer httpRL.Close()
+	dnsRL := ratelimit.New(dnsRate)
+	defer dnsRL.Close()
 
 	opts := pipeline.Options{
 		Domain:   domain,
 		Sources:  sources.Default(sourceClient),
-		Resolver: resolve.New(concurrency, rl),
-		Prober:   probe.New(concurrency, probeClient, rl),
+		Resolver: resolve.New(concurrency, dnsRL),
+		Prober:   probe.New(concurrency, probeClient, httpRL),
 	}
 	if !silent {
+		fmt.Fprintln(os.Stderr, ">  querying sources; resolving and probing as results arrive…")
 		opts.OnSourceDone = func(name string, found int, err error) {
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "   [%-12s] %4d  (partial: %v)\n", name, found, err)
@@ -104,14 +113,14 @@ func main() {
 				fmt.Fprintf(os.Stderr, "   [%-12s] %4d\n", name, found)
 			}
 		}
-		opts.OnCandidate = func(total int) {
-			fmt.Fprintf(os.Stderr, "\n>  %d unique candidates — resolving and probing…\n\n", total)
-		}
 	}
 
 	report, err := pipeline.Run(ctx, opts)
 	if report == nil {
 		fatal("run failed: %v", err)
+	}
+	if !silent {
+		fmt.Fprintln(os.Stderr) // separate the progress lines from the results
 	}
 
 	w := os.Stdout
