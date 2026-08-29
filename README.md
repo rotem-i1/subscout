@@ -79,6 +79,16 @@ stdout — `subscout target.com -json | jq` just works.
 go install github.com/rotem-i1/subscout/cmd/subscout@latest
 ```
 
+The binary lands in `$(go env GOPATH)/bin` (usually `~/go/bin`) — add it to
+your `PATH` if it isn't already.
+
+**On Kali / Debian / Ubuntu** (if you don't have Go yet):
+
+```sh
+sudo apt install -y golang-go
+go install github.com/rotem-i1/subscout/cmd/subscout@latest
+```
+
 **From source:**
 
 ```sh
@@ -87,8 +97,10 @@ cd subscout
 make build        # produces ./bin/subscout
 ```
 
-The only build requirement is the Go toolchain (1.27+). **subscout has no
-third-party dependencies** — nothing to audit, nothing to pin.
+The only build requirement is the Go toolchain (**1.21+**). **subscout has no
+third-party dependencies** — nothing to audit, nothing to pin. It is pure Go and
+cross-compiles to a single static binary for Linux, macOS and Windows
+(`GOOS=linux GOARCH=amd64 go build ./cmd/subscout`).
 
 ---
 
