@@ -1,0 +1,90 @@
+// Package sources provides passive, keyless subdomain discovery.
+//
+// Every Source queries a public dataset (Certificate Transparency logs,
+// public DNS/host search APIs) — it never brute-forces the target or touches
+// the target's own infrastructure. Sources are safe for concurrent use and
+// return partial results plus an error rather than failing the whole run.
+package sources
+
+import (
+	"context"
+	"net/http"
+	"sort"
+	"strings"
+)
+
+const userAgent = "subscout/1.0 (+https://github.com/rotem-i1/subscout)"
+
+// Source is a passive source of subdomains for a given apex domain.
+type Source interface {
+	// Name is a short identifier used in progress output.
+	Name() string
+	// Enumerate returns subdomains discovered for domain. Implementations
+	// should honor ctx cancellation and return whatever they gathered so far
+	// alongside any error.
+	Enumerate(ctx context.Context, domain string) ([]string, error)
+}
+
+// Default returns the built-in sources that need no API key.
+func Default(client *http.Client) []Source {
+	return []Source{
+		CrtSh{client: client},
+		HackerTarget{client: client},
+		RapidDNS{client: client},
+	}
+}
+
+// clean normalizes a raw host candidate and reports whether it is a valid
+// subdomain of domain (or the apex itself). It lowercases, strips wildcards,
+// URL cruft and ports, then verifies the ".domain" suffix.
+func clean(raw, domain string) (string, bool) {
+	h := strings.ToLower(strings.TrimSpace(raw))
+	h = strings.TrimPrefix(h, "*.")
+	h = strings.TrimPrefix(h, ".")
+	if i := strings.Index(h, "://"); i >= 0 {
+		h = h[i+3:]
+	}
+	if i := strings.IndexAny(h, "/?#"); i >= 0 {
+		h = h[:i]
+	}
+	if i := strings.LastIndex(h, "@"); i >= 0 {
+		h = h[i+1:]
+	}
+	if i := strings.LastIndex(h, ":"); i >= 0 {
+		h = h[:i]
+	}
+	h = strings.Trim(h, ".")
+	if h == "" || strings.ContainsAny(h, " \t*_") {
+		return "", false
+	}
+	if h == domain {
+		return h, true
+	}
+	if strings.HasSuffix(h, "."+domain) {
+		return h, true
+	}
+	return "", false
+}
+
+// Merge normalizes, filters to domain, dedupes and sorts candidate hosts.
+// A single input string may carry several hosts separated by whitespace,
+// commas or newlines (crt.sh does this), so those are split first.
+func Merge(domain string, candidates []string) []string {
+	set := make(map[string]struct{})
+	split := func(r rune) bool {
+		return r == '\n' || r == '\r' || r == ',' || r == ' ' || r == '\t'
+	}
+	for _, c := range candidates {
+		for _, part := range strings.FieldsFunc(c, split) {
+			if h, ok := clean(part, domain); ok {
+				set[h] = struct{}{}
+			}
+		}
+	}
+	out := make([]string, 0, len(set))
+	for h := range set {
+		out = append(out, h)
+	}
+	sort.Strings(out)
+	return out
+}
